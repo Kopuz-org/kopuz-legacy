@@ -1,8 +1,14 @@
+use ::server::source::TrackFavorite;
 use config::{AppConfig, ListenNowStyle, UiStyle};
 use dioxus::prelude::*;
+use hooks::db_reactivity::Table;
+use hooks::use_db_queries::{
+    use_active_source, use_album_tracks, use_albums, use_artist_sample_tracks, use_favorites,
+    use_playlists, use_top_genre, use_tracks_by_keys,
+};
 use rand::rng;
 use rand::seq::SliceRandom;
-use reader::{Album, FavoritesStore, Library, PlaylistStore, Track};
+use reader::{Album, Track};
 use std::collections::HashMap;
 
 type AlbumCard = (String, String, String, Option<String>);
@@ -32,48 +38,21 @@ fn section_label(key: &str) -> String {
     i18n::t(i18n_key).to_string()
 }
 
-fn server_track_id(path: &str) -> Option<String> {
-    let mut parts = path.split(':');
-    let prefix = parts.next()?;
-    let id = parts.next()?;
-    if prefix == "jellyfin" || prefix == "subsonic" || prefix == "ytmusic" || prefix == "soundcloud"
-    {
-        Some(id.to_string())
-    } else {
-        None
-    }
-}
-
 fn album_cover_url(conf: &AppConfig, album: &Album) -> Option<String> {
-    let server = conf.server.as_ref()?;
-    let cover_path = album.cover_path.as_ref()?;
-    utils::jellyfin_image::jellyfin_image_url_from_path(
-        &cover_path.to_string_lossy(),
-        &server.url,
-        server.access_token.as_deref(),
-        384,
-        80,
-    )
+    ::server::cover::from_path(conf, album.cover_path.as_deref(), 384).map(|c| c.to_string())
 }
 
+/// A track's cover, source-agnostic via the cover seam — the track self-describes
+/// its cover (a local row's path is projected from its album by the DB read layer).
 fn track_cover_url(conf: &AppConfig, track: &Track) -> Option<String> {
-    let server = conf.server.as_ref()?;
-    let path_str = track.path.to_string_lossy();
-    utils::jellyfin_image::track_cover_url_with_album_fallback(
-        &path_str,
-        &track.album_id,
-        &server.url,
-        server.access_token.as_deref(),
-        384,
-        80,
-    )
+    ::server::cover::track(conf, track, 384).map(|c| c.to_string())
 }
 
+/// The source-agnostic Home body (sections + hero). Rendered for local and any
+/// server; the active source decides the data, covers (via the source seam), the
+/// recently-played list, and offline/sync gating.
 #[component]
-pub fn JellyfinHome(
-    library: Signal<Library>,
-    playlist_store: Signal<PlaylistStore>,
-    favorites_store: Signal<FavoritesStore>,
+pub fn HomeBody(
     edit_mode: Signal<bool>,
     on_select_album: EventHandler<String>,
     on_play_album: EventHandler<String>,
@@ -82,21 +61,46 @@ pub fn JellyfinHome(
 ) -> Element {
     let is_offline = use_context::<Signal<bool>>();
     let mut config = use_context::<Signal<AppConfig>>();
+    let source = use_active_source();
+    let active_source = use_context::<Signal<::server::source::ActiveSource>>();
+    let caps = use_memo(move || active_source.read().capabilities());
     let mut has_fetched = use_signal(|| false);
 
-    let mut fetch_jellyfin = move || {
+    let albums_res = use_albums(source);
+    let playlists_res = use_playlists();
+    let offline_keys = use_memo(move || -> Vec<String> {
+        if !(caps().downloads && *is_offline.read()) {
+            return Vec::new();
+        }
+        config
+            .read()
+            .offline_tracks
+            .iter()
+            .filter(|(_, path)| std::path::Path::new(path).exists())
+            .map(|(id, _)| id.clone())
+            .collect()
+    });
+    let offline_tracks_res = use_tracks_by_keys(source, offline_keys);
+    // Recently-played for the active source (each source keeps its own history).
+    let recent_tracks_res = hooks::use_db_queries::use_recently_played(source);
+    let top_genre_res = use_top_genre(source);
+    let artist_samples_res = use_artist_sample_tracks(source, 30);
+
+    // Servers fill an empty cache by syncing; local is populated by the scan.
+    let mut fetch_remote = move || {
         has_fetched.set(true);
         spawn(async move {
-            let _ = crate::server::subsonic_sync::sync_server_library(library, config, false).await;
+            let _ = crate::server::subsonic_sync::sync_server_library(false).await;
         });
     };
 
     use_effect(move || {
-        if !*has_fetched.read() {
-            if library.read().jellyfin_tracks.is_empty()
-                && library.read().jellyfin_albums.is_empty()
-            {
-                fetch_jellyfin();
+        if !caps().sync || *has_fetched.read() {
+            return;
+        }
+        if let Some(albums) = albums_res.read().as_ref() {
+            if albums.is_empty() {
+                fetch_remote();
             } else {
                 has_fetched.set(true);
             }
@@ -104,10 +108,9 @@ pub fn JellyfinHome(
     });
 
     let jellyfin_albums_all = use_memo(move || -> Vec<AlbumCard> {
-        let lib = library.read();
         let conf = config.read();
 
-        let mut albums = lib.jellyfin_albums.clone();
+        let mut albums = albums_res.read().clone().unwrap_or_default();
         albums.sort_by(|a, b| {
             a.title
                 .trim()
@@ -118,19 +121,13 @@ pub fn JellyfinHome(
         let mut unique_albums = Vec::new();
         let mut seen_titles = std::collections::HashSet::new();
 
-        let offline = *is_offline.read();
+        let offline = caps().downloads && *is_offline.read();
         let downloaded_album_ids: std::collections::HashSet<String> = if offline {
-            lib.jellyfin_tracks
+            offline_tracks_res
+                .read()
+                .clone()
+                .unwrap_or_default()
                 .iter()
-                .filter(|t| {
-                    let id = t.path.to_string_lossy();
-                    let id_str = id.split(':').nth(1).unwrap_or(&id);
-                    if let Some(path_str) = conf.offline_tracks.get(id_str) {
-                        std::path::Path::new(path_str).exists()
-                    } else {
-                        false
-                    }
-                })
                 .map(|t| t.album_id.clone())
                 .collect()
         } else {
@@ -175,9 +172,8 @@ pub fn JellyfinHome(
     });
 
     let new_releases = use_memo(move || -> Vec<AlbumCard> {
-        let lib = library.read();
         let conf = config.read();
-        let mut albums = lib.jellyfin_albums.clone();
+        let mut albums = albums_res.read().clone().unwrap_or_default();
         albums.sort_by_key(|b| std::cmp::Reverse(b.year));
         let mut unique = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -207,11 +203,11 @@ pub fn JellyfinHome(
     });
 
     let recently_added = use_memo(move || -> Vec<AlbumCard> {
-        let lib = library.read();
         let conf = config.read();
+        let all_albums = albums_res.read().clone().unwrap_or_default();
         let mut unique = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for album in lib.jellyfin_albums.iter().rev() {
+        for album in all_albums.iter().rev() {
             if is_unknown_album(&album.title) || is_unknown_artist(&album.artist) {
                 continue;
             }
@@ -237,106 +233,64 @@ pub fn JellyfinHome(
     });
 
     let continue_listening = use_memo(move || {
-        let lib = library.read();
         let conf = config.read();
-        let track_by_id: HashMap<String, &Track> = lib
-            .jellyfin_tracks
-            .iter()
-            .filter_map(|t| server_track_id(&t.path.to_string_lossy()).map(|id| (id, t)))
-            .collect();
-        let album_by_id: HashMap<&str, &Album> = lib
-            .jellyfin_albums
-            .iter()
-            .map(|a| (a.id.as_str(), a))
-            .collect();
+        let recent_tracks = recent_tracks_res.read().clone().unwrap_or_default();
+        let all_albums = albums_res.read().clone().unwrap_or_default();
+        let album_by_id: HashMap<&str, &Album> =
+            all_albums.iter().map(|a| (a.id.as_str(), a)).collect();
         let mut out: Vec<(Track, Option<Album>, Option<String>)> = Vec::new();
         let mut seen_albums = std::collections::HashSet::new();
-        for id in conf.recently_played_server.iter() {
-            if let Some(track) = track_by_id.get(id) {
-                if track.title.trim().is_empty() {
+        for track in recent_tracks.iter() {
+            if track.title.trim().is_empty() {
+                continue;
+            }
+            let album = album_by_id.get(track.album_id.as_str()).copied().cloned();
+            if let Some(ref album_ref) = album {
+                if is_unknown_album(&album_ref.title) || is_unknown_artist(&album_ref.artist) {
                     continue;
                 }
-                let album = album_by_id.get(track.album_id.as_str()).copied().cloned();
-                if let Some(ref album_ref) = album {
-                    if is_unknown_album(&album_ref.title) || is_unknown_artist(&album_ref.artist) {
-                        continue;
-                    }
-                } else if is_unknown_artist(&track.artist) {
-                    continue;
-                }
-                if let Some(ref a) = album
-                    && !seen_albums.insert(a.id.clone())
-                {
-                    continue;
-                }
-                let cover = track_cover_url(&conf, track);
-                out.push(((*track).clone(), album, cover));
-                if out.len() >= 10 {
-                    break;
-                }
+            } else if is_unknown_artist(&track.artist) {
+                continue;
+            }
+            if let Some(ref a) = album
+                && !seen_albums.insert(a.id.clone())
+            {
+                continue;
+            }
+            let cover = track_cover_url(&conf, track);
+            out.push((track.clone(), album, cover));
+            if out.len() >= 10 {
+                break;
             }
         }
         out
     });
 
     let hero_entry = use_memo(move || {
-        let lib = library.read();
         let conf = config.read();
-        let track_by_id: HashMap<String, &Track> = lib
-            .jellyfin_tracks
-            .iter()
-            .filter_map(|t| server_track_id(&t.path.to_string_lossy()).map(|id| (id, t)))
-            .collect();
-        let album_by_id: HashMap<&str, &Album> = lib
-            .jellyfin_albums
-            .iter()
-            .map(|a| (a.id.as_str(), a))
-            .collect();
+        let recent_tracks = recent_tracks_res.read().clone().unwrap_or_default();
+        let all_albums = albums_res.read().clone().unwrap_or_default();
+        let album_by_id: HashMap<&str, &Album> =
+            all_albums.iter().map(|a| (a.id.as_str(), a)).collect();
 
-        for id in conf.recently_played_server.iter() {
-            if let Some(track) = track_by_id.get(id) {
-                if track.title.trim().is_empty() {
-                    continue;
-                }
-                let album = album_by_id.get(track.album_id.as_str()).copied().cloned();
-                let cover = track_cover_url(&conf, track);
-                return Some(((*track).clone(), album, cover));
+        for track in recent_tracks.iter() {
+            if track.title.trim().is_empty() {
+                continue;
             }
+            let album = album_by_id.get(track.album_id.as_str()).copied().cloned();
+            let cover = track_cover_url(&conf, track);
+            return Some((track.clone(), album, cover));
         }
         None
     });
 
     let made_for_you = use_memo(move || -> (String, Vec<AlbumCard>) {
-        let lib = library.read();
         let conf = config.read();
-        let mut genre_scores: HashMap<String, u64> = HashMap::new();
-        let album_genre: HashMap<&str, &str> = lib
-            .jellyfin_albums
-            .iter()
-            .map(|a| (a.id.as_str(), a.genre.as_str()))
-            .collect();
-        for track in &lib.jellyfin_tracks {
-            let path = track.path.to_string_lossy().to_string();
-            let plays = conf.listen_counts.get(&path).copied().unwrap_or(0);
-            if plays == 0 {
-                continue;
-            }
-            if let Some(genre) = album_genre.get(track.album_id.as_str()) {
-                if genre.trim().is_empty() {
-                    continue;
-                }
-                *genre_scores.entry(genre.to_string()).or_insert(0) += plays;
-            }
-        }
-        let top_genre = genre_scores
-            .into_iter()
-            .max_by_key(|(_, v)| *v)
-            .map(|(k, _)| k);
-        let Some(top_genre) = top_genre else {
+        let all_albums = albums_res.read().clone().unwrap_or_default();
+        let Some(top_genre) = top_genre_res.read().clone().flatten() else {
             return (String::new(), Vec::new());
         };
-        let mut albums: Vec<Album> = lib
-            .jellyfin_albums
+        let mut albums: Vec<Album> = all_albums
             .iter()
             .filter(|a| {
                 a.genre == top_genre && !is_unknown_album(&a.title) && !is_unknown_artist(&a.artist)
@@ -362,24 +316,17 @@ pub fn JellyfinHome(
     });
 
     let jellyfin_artists = use_memo(move || {
-        let lib = library.read();
         let conf = config.read();
+        let tracks = if caps().downloads && *is_offline.read() {
+            let mut downloaded = offline_tracks_res.read().clone().unwrap_or_default();
+            downloaded.sort_by_key(|a| a.artist.to_lowercase());
+            downloaded
+        } else {
+            artist_samples_res.read().clone().unwrap_or_default()
+        };
         let mut unique_artists = std::collections::HashSet::new();
         let mut artist_list = Vec::new();
-        let offline = *is_offline.read();
-        for track in &lib.jellyfin_tracks {
-            if offline {
-                let s = track.path.to_string_lossy();
-                let id = s.split(':').nth(1).unwrap_or(&s);
-                let is_downloaded = if let Some(path_str) = conf.offline_tracks.get(id) {
-                    std::path::Path::new(path_str).exists()
-                } else {
-                    false
-                };
-                if !is_downloaded {
-                    continue;
-                }
-            }
+        for track in &tracks {
             if is_unknown_artist(&track.artist) {
                 continue;
             }
@@ -394,12 +341,23 @@ pub fn JellyfinHome(
         artist_list
     });
 
-    let recent_playlists = use_memo(move || {
-        let store = playlist_store.read();
-        let conf = config.read();
-        let offline = *is_offline.read();
+    let playlist_cover_keys = use_memo(move || -> Vec<String> {
+        let store = playlists_res.read().clone().unwrap_or_default();
         store
-            .jellyfin_playlists
+            .playlists
+            .iter()
+            .filter_map(|p| p.tracks.first().cloned())
+            .collect()
+    });
+    let playlist_cover_tracks_res = use_tracks_by_keys(source, playlist_cover_keys);
+
+    let recent_playlists = use_memo(move || {
+        let store = playlists_res.read().clone().unwrap_or_default();
+        let cover_tracks = playlist_cover_tracks_res.read().clone().unwrap_or_default();
+        let conf = config.read();
+        let offline = caps().downloads && *is_offline.read();
+        store
+            .playlists
             .iter()
             .filter(|p| {
                 if !offline {
@@ -417,27 +375,27 @@ pub fn JellyfinHome(
             .rev()
             .take(10)
             .cloned()
-            .map(|p| (p.id, p.name, p.tracks.len(), p.tracks.first().cloned()))
+            .map(|p| {
+                let cover_url = p.tracks.first().and_then(|tid| {
+                    cover_tracks
+                        .iter()
+                        .find(|t| {
+                            let id = t.id.key();
+                            !id.is_empty() && id.as_ref() == tid.as_str()
+                        })
+                        .and_then(|t| track_cover_url(&conf, t))
+                });
+                (p.id, p.name, p.tracks.len(), cover_url)
+            })
             .collect::<Vec<_>>()
     });
 
     let jellyfin_hero_cover = use_memo(move || {
         let conf = config.read();
-        let Some(server) = &conf.server else {
-            return None;
-        };
         let entry = hero_entry.read();
         let (_, album_opt, _) = entry.as_ref()?;
         let album = album_opt.as_ref()?;
-        album.cover_path.as_ref().and_then(|cover_path| {
-            utils::jellyfin_image::jellyfin_image_url_from_path(
-                &cover_path.to_string_lossy(),
-                &server.url,
-                server.access_token.as_deref(),
-                1400,
-                96,
-            )
-        })
+        ::server::cover::from_path(&conf, album.cover_path.as_deref(), 1400).map(|c| c.to_string())
     });
 
     let conf_snapshot = config.read();
@@ -541,8 +499,6 @@ pub fn JellyfinHome(
                                 }
                                 {render_server_section(
                                     &key_for_render,
-                                    library,
-                                    favorites_store,
                                     config,
                                     edit,
                                     is_modern,
@@ -574,8 +530,6 @@ pub fn JellyfinHome(
 #[allow(clippy::too_many_arguments)]
 fn render_server_section(
     key: &str,
-    library: Signal<Library>,
-    favorites_store: Signal<FavoritesStore>,
     config: Signal<AppConfig>,
     edit: bool,
     is_modern: bool,
@@ -598,8 +552,6 @@ fn render_server_section(
     match key {
         "hero" => rsx! {
             ServerHeroBanner {
-                library,
-                favorites_store,
                 config,
                 edit,
                 is_modern,
@@ -662,7 +614,6 @@ fn render_server_section(
             scroll_container,
         ),
         "playlists" => render_playlists(
-            library,
             config,
             is_modern,
             recent_playlists,
@@ -675,8 +626,6 @@ fn render_server_section(
 
 #[component]
 fn ServerHeroBanner(
-    library: Signal<Library>,
-    favorites_store: Signal<FavoritesStore>,
     mut config: Signal<AppConfig>,
     edit: bool,
     is_modern: bool,
@@ -687,6 +636,24 @@ fn ServerHeroBanner(
     let mut is_resizing = use_signal(|| false);
     let mut start_y = use_signal(|| 0.0_f64);
     let mut start_h = use_signal(|| 0_u32);
+
+    let gens = hooks::db_reactivity::use_generations();
+    let source = use_active_source();
+    let active_source = use_context::<Signal<::server::source::ActiveSource>>();
+    // The track's own `album_id` (not the resolved `Album`, which lags behind a
+    // separate albums query) — so the play button and the favorite-state heart
+    // work the instant the hero track renders, not only once albums load.
+    let hero_album_id_val = hero_entry
+        .as_ref()
+        .map(|(t, _, _)| t.album_id.clone())
+        .unwrap_or_default();
+    let mut hero_album_id = use_signal(|| hero_album_id_val.clone());
+    if *hero_album_id.peek() != hero_album_id_val {
+        hero_album_id.set(hero_album_id_val);
+    }
+    let hero_album_id_memo = use_memo(move || hero_album_id.read().clone());
+    let hero_tracks_res = use_album_tracks(source, hero_album_id_memo);
+    let favorites_res = use_favorites();
 
     use_effect(move || {
         if *is_resizing.read() {
@@ -750,11 +717,16 @@ fn ServerHeroBanner(
         section { class: "{section_class}", style: "{section_style}",
             if !show_empty_state {
                 if let Some((_, _album_opt, entry_cover)) = hero_entry.as_ref() {
-                    div { class: "absolute inset-0",
+                    div { class: "absolute inset-0 overflow-hidden",
                         if let Some(url) = hero_cover.clone().or(entry_cover.clone()) {
-                            img { src: "{url}", class: "w-full h-full object-cover", decoding: "async" }
+                            img {
+                                src: "{url}",
+                                class: "absolute inset-0 w-full h-full object-cover object-center",
+                                decoding: "async",
+                            }
                         }
-                        div { class: "absolute inset-0 bg-gradient-to-r from-black/90 via-black/40 to-transparent" }
+                        div { class: "absolute inset-0 bg-gradient-to-r from-black/95 via-black/60 to-black/20" }
+                        div { class: "absolute inset-0 bg-gradient-to-t from-black/50 to-transparent" }
                     }
                 }
                 div { class: "relative h-full flex flex-col justify-center p-8 md:p-12",
@@ -770,9 +742,9 @@ fn ServerHeroBanner(
                         button {
                             class: "flex items-center gap-3 bg-white text-black px-8 py-3 rounded-full font-bold hover:bg-white/90 hover:scale-105 active:scale-95 transition-all w-fit",
                             onclick: {
-                                let id = hero_entry.as_ref().and_then(|(_, a, _)| a.as_ref().map(|a| a.id.clone()));
+                                let id = hero_entry.as_ref().map(|(t, _, _)| t.album_id.clone());
                                 move |_| {
-                                    if let Some(id) = id.clone() {
+                                    if let Some(id) = id.clone().filter(|s| !s.is_empty()) {
                                         on_play_album.call(id)
                                     }
                                 }
@@ -781,17 +753,21 @@ fn ServerHeroBanner(
                             span { class: "text-sm", "{i18n::t(\"start_listening\")}" }
                         }
                         {
-                            let album_id_hero = hero_entry.as_ref().and_then(|(_, a, _)| a.as_ref().map(|a| a.id.clone()));
                             let jelly_hero_fav = {
-                                let lib = library.read();
-                                let store = favorites_store.read();
-                                let tracks: Vec<_> = lib.jellyfin_tracks.iter()
-                                    .filter(|t| album_id_hero.as_deref() == Some(t.album_id.as_str()))
+                                let tracks = if hero_album_id.read().is_empty() {
+                                    Vec::new()
+                                } else {
+                                    hero_tracks_res.read().clone().unwrap_or_default()
+                                };
+                                let favs: std::collections::HashSet<String> = favorites_res
+                                    .read()
+                                    .clone()
+                                    .unwrap_or_default()
+                                    .into_iter()
                                     .collect();
                                 !tracks.is_empty() && tracks.iter().all(|t| {
-                                    let path_str = t.path.to_string_lossy();
-                                    let parts: Vec<&str> = path_str.split(':').collect();
-                                    parts.len() >= 2 && store.is_jellyfin_favorite(parts[1])
+                                    let id = t.id.key();
+                                    !id.is_empty() && favs.contains(id.as_ref())
                                 })
                             };
                             let hero_heart_class = if jelly_hero_fav {
@@ -800,44 +776,24 @@ fn ServerHeroBanner(
                                 "w-11 h-11 rounded-full bg-white/10 border border-white/20 flex items-center justify-center text-white hover:bg-white/20 transition-all"
                             };
                             let hero_heart_icon = if jelly_hero_fav { "fa-solid fa-heart" } else { "fa-regular fa-heart" };
-                            let mut favorites_store = favorites_store;
                             rsx! {
                                 button {
                                     class: "{hero_heart_class}",
                                     onclick: move |_| {
-                                        let tracks: Vec<_> = {
-                                            let lib = library.read();
-                                            lib.jellyfin_tracks.iter()
-                                                .filter(|t| album_id_hero.as_deref() == Some(t.album_id.as_str()))
-                                                .cloned()
-                                                .collect()
+                                        let tracks: Vec<_> = if hero_album_id.peek().is_empty() {
+                                            Vec::new()
+                                        } else {
+                                            hero_tracks_res.read().clone().unwrap_or_default()
                                         };
                                         let new_fav = !jelly_hero_fav;
-                                        for track in &tracks {
-                                            let path_str = track.path.to_string_lossy().to_string();
-                                            let parts: Vec<&str> = path_str.split(':').collect();
-                                            if parts.len() >= 2 {
-                                                favorites_store.write().set_jellyfin(parts[1].to_string(), new_fav);
-                                            }
-                                        }
-                                        let track_ids: Vec<String> = tracks.iter().filter_map(|t| {
-                                            let path_str = t.path.to_string_lossy().to_string();
-                                            let parts: Vec<&str> = path_str.split(':').collect();
-                                            if parts.len() >= 2 { Some(parts[1].to_string()) } else { None }
-                                        }).collect();
+                                        let source = active_source.peek().clone();
                                         spawn(async move {
-                                            let Some(conn) =
-                                                ::server::server_ops::ServerConn::resolve(&config.peek())
-                                            else {
-                                                return;
-                                            };
-                                            if let Err(e) = ::server::server_ops::set_tracks_favorite(
-                                                &conn, &track_ids, new_fav,
-                                            )
-                                            .await
-                                            {
-                                                tracing::warn!(error = %e, "failed to sync favorite");
+                                            for t in &tracks {
+                                                let _ = t.set_favorite(&source, new_fav).await;
                                             }
+                                            gens.bump(Table::Favorites);
+                                            // Pending DB rows; the reconciler pushes them.
+                                            hooks::use_sync_task::nudge();
                                         });
                                     },
                                     i { class: "{hero_heart_icon}" }
@@ -911,7 +867,7 @@ fn render_continue_listening(
                         let album_id_opt = album_opt.as_ref().map(|a| a.id.clone());
                         let album_id_click = album_id_opt.clone();
                         let album_id_play = album_id_opt.clone();
-                        let key = track.path.to_string_lossy().to_string();
+                        let key = track.id.uid();
                         rsx! {
                             div {
                                 key: "{key}",
@@ -929,16 +885,12 @@ fn render_continue_listening(
                                             i { class: "fa-solid fa-music text-3xl text-white/20" }
                                         }
                                     }
-                                    div {
-                                        class: "absolute right-2 bottom-2 w-10 h-10 rounded-full flex items-center justify-center opacity-0 group-hover:opacity-100 transition-all translate-y-2 group-hover:translate-y-0",
-                                        style: "background: var(--color-indigo-500);",
-                                        onclick: move |evt| {
-                                            evt.stop_propagation();
-                                            if let Some(id) = album_id_play.clone() {
-                                                on_play_album.call(id);
-                                            }
-                                        },
-                                        i { class: "fa-solid fa-play text-white text-xs ml-0.5" }
+                                    components::album_play_button::AlbumPlayButton {
+                                        album_id: album_id_play.clone(),
+                                        on_play_album,
+                                        class: "absolute right-2 bottom-2 w-10 h-10 rounded-full flex items-center justify-center opacity-0 group-hover:opacity-100 transition-all translate-y-2 group-hover:translate-y-0".to_string(),
+                                        style: "background: var(--color-indigo-500);".to_string(),
+                                        icon_extra: "text-white text-xs".to_string(),
                                     }
                                 }
                                 h3 { class: "text-white font-semibold truncate text-sm", "{title}" }
@@ -990,14 +942,12 @@ fn render_listen_now(
                                         i { class: "fa-solid fa-compact-disc text-2xl text-white/20" }
                                     }
                                 }
-                                div {
-                                    class: "absolute right-2 bottom-2 w-9 h-9 rounded-full flex items-center justify-center opacity-0 group-hover:opacity-100 transition-all translate-y-2 group-hover:translate-y-0",
-                                    style: "background: var(--color-indigo-500);",
-                                    onclick: {
-                                        let id = album_id.clone();
-                                        move |evt| { evt.stop_propagation(); on_play_album.call(id.clone()); }
-                                    },
-                                    i { class: "fa-solid fa-play text-white text-xs ml-0.5" }
+                                components::album_play_button::AlbumPlayButton {
+                                    album_id: Some(album_id.clone()),
+                                    on_play_album,
+                                    class: "absolute right-2 bottom-2 w-9 h-9 rounded-full flex items-center justify-center opacity-0 group-hover:opacity-100 transition-all translate-y-2 group-hover:translate-y-0".to_string(),
+                                    style: "background: var(--color-indigo-500);".to_string(),
+                                    icon_extra: "text-white text-xs".to_string(),
                                 }
                             }
                             h3 { class: "text-white font-semibold truncate text-sm", "{title}" }
@@ -1029,16 +979,11 @@ fn render_listen_now(
                                 p { class: "text-xs text-white/50 truncate font-semibold mt-1", "{artist}" }
                             }
                             div { class: "opacity-0 group-hover:opacity-100 transition-all duration-300 translate-x-2 group-hover:translate-x-0",
-                                div {
-                                    class: "w-8 h-8 rounded-full bg-white/10 flex items-center justify-center hover:bg-white/20 transition-colors",
-                                    onclick: {
-                                        let id = album_id.clone();
-                                        move |evt| {
-                                            evt.stop_propagation();
-                                            on_play_album.call(id.clone());
-                                        }
-                                    },
-                                    i { class: "fa-solid fa-play text-white/80 text-xs" }
+                                components::album_play_button::AlbumPlayButton {
+                                    album_id: Some(album_id.clone()),
+                                    on_play_album,
+                                    class: "w-8 h-8 rounded-full bg-white/10 flex items-center justify-center hover:bg-white/20 transition-colors".to_string(),
+                                    icon_extra: "text-white/80 text-xs".to_string(),
                                 }
                             }
                         }
@@ -1108,7 +1053,6 @@ fn render_top_artists(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_albums_row(
     scroll_id: &'static str,
     title: String,
@@ -1163,16 +1107,11 @@ fn render_albums_row(
                                 }
                             }
                             div { class: "absolute inset-0 bg-black/0 group-hover:bg-black/20 transition-colors duration-300" }
-                            div {
-                                class: "absolute right-3 bottom-3 w-10 h-10 bg-white text-black rounded-full flex items-center justify-center translate-y-4 opacity-0 group-hover:translate-y-0 group-hover:opacity-100 transition-all duration-300",
-                                onclick: {
-                                    let id = album_id.clone();
-                                    move |evt| {
-                                        evt.stop_propagation();
-                                        on_play_album.call(id.clone());
-                                    }
-                                },
-                                i { class: "fa-solid fa-play ml-0.5 text-sm" }
+                            components::album_play_button::AlbumPlayButton {
+                                album_id: Some(album_id.clone()),
+                                on_play_album,
+                                class: "absolute right-3 bottom-3 w-10 h-10 bg-white text-black rounded-full flex items-center justify-center translate-y-4 opacity-0 group-hover:translate-y-0 group-hover:opacity-100 transition-all duration-300".to_string(),
+                                icon_extra: "text-sm".to_string(),
                             }
                         }
                         h3 { class: "text-white font-bold truncate text-sm md:text-base px-1", "{title}" }
@@ -1185,8 +1124,7 @@ fn render_albums_row(
 }
 
 fn render_playlists(
-    library: Signal<Library>,
-    config: Signal<AppConfig>,
+    _config: Signal<AppConfig>,
     is_modern: bool,
     recent_playlists: Vec<(String, String, usize, Option<String>)>,
     on_select_playlist: EventHandler<String>,
@@ -1220,35 +1158,8 @@ fn render_playlists(
             div {
                 id: "jelly-playlists-scroll",
                 class: "flex overflow-x-auto gap-6 pb-6 pt-2 scrollbar-hide scroll-smooth -mx-2 px-2",
-                for (id, name, track_count, first_track_id) in recent_playlists {
+                for (id, name, track_count, cover_url) in recent_playlists {
                     {
-                        let cover_url = if let Some(tid) = first_track_id {
-                            let lib = library.peek();
-                            lib.jellyfin_tracks
-                                .iter()
-                                .find(|t| {
-                                    let s = t.path.to_string_lossy();
-                                    s.split(':').nth(1).map(|id| id == tid).unwrap_or(false)
-                                })
-                                .and_then(|t| {
-                                    let conf = config.peek();
-                                    if let Some(server) = &conf.server {
-                                        let path_str = t.path.to_string_lossy();
-                                        utils::jellyfin_image::track_cover_url_with_album_fallback(
-                                            &path_str,
-                                            &t.album_id,
-                                            &server.url,
-                                            server.access_token.as_deref(),
-                                            384,
-                                            80,
-                                        )
-                                    } else {
-                                        None
-                                    }
-                                })
-                        } else {
-                            None
-                        };
                         rsx! {
                             div {
                                 key: "{id}",
@@ -1284,5 +1195,3 @@ fn render_playlists(
         }
     }
 }
-
-pub use JellyfinHome as ServerHome;
