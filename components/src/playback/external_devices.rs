@@ -1,20 +1,22 @@
-//! Spotify Connect device picker: routes kopuz's Spotify playback to any of
-//! the account's devices (phone, desktop app, speakers) or back to the in-app
-//! player. The `SpotifyDevicesButton` in the bottombar toggles a docked
-//! `SpotifyDevicesPanel` that slides in on the right like the queue rightbar,
-//! mirroring Spotify's own "Connect to a device" panel. Both render nothing
-//! unless Spotify is the signed-in active server.
+//! Device picker for a source that plays somewhere other than this app: routes
+//! playback to any of the account's devices (phone, desktop app, speakers) or
+//! back to the in-app player. The `ExternalDevicesButton` in the bottombar
+//! toggles a docked `ExternalDevicesPanel` that slides in on the right like the
+//! queue rightbar. Both render nothing unless the active source says it has
+//! devices and is signed in.
+//!
+//! The devices are the daemon's answer: it holds the token, it moves playback
+//! between them, it is what notices one that started playing on its own, and it
+//! picks the glyph for each, so no vocabulary of any one service reaches here.
 
 use dioxus::prelude::*;
 use hooks::use_player_controller::PlayerController;
 
-/// True when Spotify is the active server and we hold an access token — the
-/// only state in which either device widget should appear.
-fn spotify_active(ctrl: &PlayerController) -> bool {
-    let cfg = ctrl.config.read();
-    cfg.server
-        .as_ref()
-        .is_some_and(|s| s.service == config::MusicService::Spotify && s.access_token.is_some())
+/// Whether the active source plays devices of its own, and which one to ask.
+fn device_source(source: &Memo<Option<api::SourceInfo>>) -> Option<String> {
+    let source = source.read();
+    let source = source.as_ref()?;
+    (source.capabilities.external_devices && source.authenticated).then(|| source.id.clone())
 }
 
 /// One selectable target in the device panel, styled like the rightbar's queue
@@ -23,7 +25,7 @@ fn spotify_active(ctrl: &PlayerController) -> bool {
 /// indicator when it's the current playback target.
 #[component]
 fn DeviceRow(
-    icon: &'static str,
+    icon: api::Icon,
     name: String,
     subtitle: Option<String>,
     chosen: bool,
@@ -50,7 +52,7 @@ fn DeviceRow(
                 } else {
                     "background: rgba(255,255,255,0.06); color: rgba(255,255,255,0.6);"
                 },
-                i { class: "{icon} text-sm" }
+                crate::forms::Glyph { icon, class: "text-sm".to_string() }
             }
 
             div { class: "flex-1 min-w-0 flex flex-col justify-center gap-0.5",
@@ -82,32 +84,32 @@ fn DeviceRow(
     }
 }
 
-/// Bottombar toggle that opens the docked device panel. Renders only when
-/// Spotify is the active server; opening the panel closes the queue rightbar so
-/// the two never fight over the right edge.
+/// Bottombar toggle that opens the docked device panel. Renders only when the
+/// active source has devices to offer; opening the panel closes the queue
+/// rightbar so the two never fight over the right edge.
 #[component]
-pub fn SpotifyDevicesButton(
+pub fn ExternalDevicesButton(
     #[props(default = false)] compact: bool,
     mut is_rightbar_open: Signal<bool>,
     mut is_devices_open: Signal<bool>,
 ) -> Element {
     let ctrl = use_context::<PlayerController>();
-
-    if !spotify_active(&ctrl) {
+    let source = hooks::sources::use_active_source_info();
+    if device_source(&source).is_none() {
         return rsx! {};
     }
 
-    let override_active = ctrl.spotify_device_override.read().is_some();
+    let elsewhere = ctrl.external_device.read().is_some();
 
     rsx! {
         button {
-            class: match (compact, override_active) {
+            class: match (compact, elsewhere) {
                 (true, true) => "w-7 h-7 flex items-center justify-center text-indigo-400 hover:text-white transition-colors",
                 (true, false) => "w-7 h-7 flex items-center justify-center text-slate-500 hover:text-white transition-colors",
                 (false, true) => "text-indigo-400 hover:text-white",
                 (false, false) => "text-slate-400 hover:text-white",
             },
-            title: i18n::t("spotify_play_on").to_string(),
+            title: i18n::t("external_play_on").to_string(),
             onclick: move |_| {
                 let now = !*is_devices_open.peek();
                 if now {
@@ -121,14 +123,16 @@ pub fn SpotifyDevicesButton(
 }
 
 /// Full-height panel docked on the right edge, sibling to the queue rightbar and
-/// styled to match it. Fetches the account's Connect devices each time it opens.
+/// styled to match it. Asks the daemon for the account's devices each time it
+/// opens.
 #[component]
-pub fn SpotifyDevicesPanel(
+pub fn ExternalDevicesPanel(
     mut is_devices_open: Signal<bool>,
     is_rightbar_open: Signal<bool>,
 ) -> Element {
-    let mut ctrl = use_context::<PlayerController>();
-    let mut devices = use_signal(Vec::<::server::spotify::api::ConnectDevice>::new);
+    let api = hooks::use_api();
+    let source = hooks::sources::use_active_source_info();
+    let playing_source = device_source(&source);
 
     // The rightbar and this panel are mutually exclusive; opening the rightbar
     // dismisses us.
@@ -139,43 +143,46 @@ pub fn SpotifyDevicesPanel(
     });
 
     // Refresh the device list every time the panel is opened.
-    use_effect(move || {
-        if !*is_devices_open.read() {
-            return;
-        }
-        let Some(access) = ctrl.spotify_access_token() else {
-            return;
-        };
-        let sdk_device = ctrl.spotify_device.peek().clone();
-        let mut ctrl = ctrl;
-        spawn(async move {
-            let list = match ::server::spotify::api::devices(&access).await {
-                Ok(list) => list,
-                Err(e) => {
-                    tracing::warn!(error = %e, "spotify device list refresh failed");
-                    return;
-                }
+    let mut devices = use_resource(move || {
+        let api = api.clone();
+        let open = is_devices_open();
+        let asked = device_source(&source);
+        async move {
+            let Some(asked) = asked.filter(|_| open) else {
+                return Vec::new();
             };
-            if let Some(active) = list
-                .iter()
-                .find(|d| d.is_active && Some(&d.id) != sdk_device.as_ref())
-            {
-                ctrl.spotify_adopt_external(active.id.clone());
-            }
-            devices.set(list);
-        });
+            api.external_devices(asked).await.unwrap_or_default()
+        }
     });
 
-    if !*is_devices_open.read() || !spotify_active(&ctrl) {
+    if playing_source.is_none() || !*is_devices_open.read() {
         return rsx! {};
     }
 
-    let sdk_device = ctrl.spotify_device.read().clone();
-    let selected = ctrl.spotify_device_override.read().clone();
+    let listed = devices.read().clone().unwrap_or_default();
+    let selected = listed
+        .iter()
+        .find(|device| device.active)
+        .map(|device| device.id.clone());
+
+    let select = move |device_id: Option<String>| {
+        let api = hooks::consume_api();
+        let asked = device_source(&source);
+        spawn(async move {
+            let Some(asked) = asked else {
+                return;
+            };
+            if let Err(error) = api.select_external_device(asked, device_id).await {
+                tracing::warn!(%error, "moving playback to another device failed");
+                hooks::toast::toast_error(&error.to_string());
+            }
+            devices.restart();
+        });
+    };
 
     rsx! {
         div {
-            id: "spotify-devices-root",
+            id: "external-devices-root",
             class: "bg-black/40 border-l border-white/5 flex flex-col h-full flex-shrink-0 z-10",
             style: "width: 320px; min-width: 320px;",
 
@@ -183,7 +190,7 @@ pub fn SpotifyDevicesPanel(
                 class: "flex items-center justify-between px-4 py-4 border-b border-white/10",
                 span {
                     class: "text-[10px] font-medium uppercase tracking-wider text-white",
-                    "{i18n::t(\"spotify_play_on\")}"
+                    "{i18n::t(\"external_play_on\")}"
                 }
                 button {
                     class: "text-white/40 hover:text-white",
@@ -194,33 +201,24 @@ pub fn SpotifyDevicesPanel(
 
             div { class: "flex-1 overflow-y-auto px-2 py-2 flex flex-col gap-0.5",
                 DeviceRow {
-                    icon: "fa-solid fa-music",
-                    name: i18n::t("spotify_this_app").to_string(),
+                    icon: api::Icon::Class("fa-solid fa-music".to_string()),
+                    name: i18n::t("external_this_app").to_string(),
                     subtitle: None,
                     chosen: selected.is_none(),
-                    onclick: move |_| {
-                        ctrl.spotify_select_device(None);
-                    },
+                    onclick: move |_| select(None),
                 }
-                for d in devices.read().iter().filter(|d| Some(&d.id) != sdk_device.as_ref()).cloned() {
+                for device in listed.iter().cloned() {
                     {
-                        let id = d.id.clone();
-                        let chosen = selected.as_deref() == Some(d.id.as_str());
-                        let icon = match d.kind.as_str() {
-                            "Smartphone" => "fa-solid fa-mobile-screen",
-                            "Speaker" => "fa-solid fa-volume-high",
-                            _ => "fa-solid fa-computer",
-                        };
+                        let id = device.id.clone();
+                        let chosen = selected.as_deref() == Some(device.id.as_str());
                         rsx! {
                             DeviceRow {
-                                key: "{d.id}",
-                                icon,
-                                name: d.name.clone(),
-                                subtitle: (!d.kind.is_empty()).then(|| d.kind.clone()),
+                                key: "{device.id}",
+                                icon: device.icon.clone(),
+                                name: device.name.clone(),
+                                subtitle: (!device.kind.is_empty()).then(|| device.kind.clone()),
                                 chosen,
-                                onclick: move |_| {
-                                    ctrl.spotify_select_device(Some(id.clone()));
-                                },
+                                onclick: move |_| select(Some(id.clone())),
                             }
                         }
                     }
