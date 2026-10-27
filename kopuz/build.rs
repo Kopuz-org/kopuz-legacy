@@ -60,6 +60,12 @@ const NETWORK_SECURITY_CONFIG: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 </network-security-config>
 "#;
 
+/// The launcher name Android users have always had, whatever the desktop binary is called.
+const APP_STRINGS: &str = r#"<resources>
+    <string name="app_name">Kopuz</string>
+</resources>
+"#;
+
 /// Media control icons, as vector drawables written into the generated project —
 /// the framework ships `ic_media_play`/`_next`/`_previous` and nothing else. Glyphs
 /// are the Material Symbols paths (Apache-2.0); `dot` marks the active state the
@@ -292,11 +298,7 @@ fn main() {
         Err(_) => return,
     };
 
-    let android_src = crate_dir
-        .join("..")
-        .join("..")
-        .join("..")
-        .join("android-src");
+    let android_src = crate_dir.join("android-src");
 
     println!("cargo:rerun-if-changed={}", android_src.display());
 
@@ -360,6 +362,14 @@ fn main() {
         NETWORK_SECURITY_CONFIG,
     );
 
+    // 5c. dx labels the app after the binary (KopuzLegacy) and rewrites this every build.
+    let strings = main_dir.join("res/values/strings.xml");
+    println!("cargo:rerun-if-changed={}", strings.display());
+    copy_str(&strings, APP_STRINGS);
+
+    // 6. dx templates `versionCode = 1` into the module's Gradle script and never
+    //    moves it, so every release would look like the same build to Android and
+    //    refuse to install over its predecessor. Derive it from the crate version.
     if let Some(app_dir) = main_dir.parent().and_then(Path::parent) {
         patch_version_code(&app_dir.join("build.gradle.kts"));
         patch_sdk_levels(&app_dir.join("build.gradle.kts"));
@@ -658,8 +668,7 @@ fn copy_file(src: &Path, dst: &Path) {
     }
 }
 
-/// Mirror of android-src/patch_manifest.py's manifest logic, in Rust so it runs as
-/// part of the cargo build. Idempotent: each insertion is guarded by a presence check.
+/// Idempotent: each insertion is guarded by a presence check.
 fn patch_manifest(path: &Path) {
     let mut content = match fs::read_to_string(path) {
         Ok(c) => c,
@@ -699,7 +708,7 @@ fn patch_manifest(path: &Path) {
             ("launchMode", "singleTask"),
             (
                 "configChanges",
-                include_str!("../../../android-src/activity-config-changes.txt").trim(),
+                include_str!("android-src/activity-config-changes.txt").trim(),
             ),
         ] {
             let marker = format!("android:{key}=\"");
