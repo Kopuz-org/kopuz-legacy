@@ -1,0 +1,54 @@
+name: ci
+
+# Releases are cut from Kopuz-org/kopuz, which carries this repo as a submodule. This checks it against kopuz master.
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    env:
+      SQLX_OFFLINE: "true"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: kopuz-legacy
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Kopuz-org/kopuz
+          path: kopuz
+          persist-credentials: false
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config libssl-dev libxdo-dev libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libglib2.0-dev libayatana-appindicator3-dev
+
+      # The toolchain and its components come from kopuz-legacy's rust-toolchain.toml.
+      - name: Install the toolchain
+        working-directory: kopuz-legacy
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kopuz-legacy
+
+      - name: Build against kopuz master
+        run: kopuz-legacy/scripts/use-kopuz.sh kopuz
+
+      - name: Check
+        working-directory: kopuz-legacy
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
