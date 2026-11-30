@@ -2,16 +2,11 @@
 module.exports = {
   mode: "all",
   content: [
-    "./apps/legacy/kopuz/**/*.{rs,html,css}",
-    "./apps/legacy/components/**/*.{rs,html,css}",
-    "./apps/legacy/pages/**/*.{rs,html,css}",
-    "./apps/legacy/hooks/**/*.{rs,html,css}",
-    "./daemon/player/**/*.{rs,html,css}",
-    "./daemon/reader/**/*.{rs,html,css}",
-    "./daemon/server/**/*.{rs,html,css}",
-    "./shared/utils/**/*.{rs,html,css}",
-    "./shared/config/**/*.{rs,html,css}",
-    "./apps/legacy/kopuz_route/**/*.{rs,html,css}",
+    "./kopuz/**/*.{rs,html,css}",
+    "./components/**/*.{rs,html,css}",
+    "./pages/**/*.{rs,html,css}",
+    "./hooks/**/*.{rs,html,css}",
+    "./kopuz_route/**/*.{rs,html,css}",
   ],
   theme: {
     extend: {

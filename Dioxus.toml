@@ -3,7 +3,7 @@ name = "Kopuz Legacy"
 default_platform = "desktop"
 
 [application.assets]
-base_path = "apps/legacy/kopuz/assets"
+base_path = "kopuz/assets"
 
 [bundle]
 identifier = "moe.kopuz.kopuz"
