@@ -272,7 +272,7 @@ fn CloudStorage(source_id: String, uploads: bool) -> Element {
                                             break;
                                         }
                                     };
-                                    let upload = api::TrackUpload { source_id: id.clone(), filename, content };
+                                    let upload = api::TrackUpload { source_id: id.clone(), filename, content, album: None };
                                     if let Err(error) = api.upload_track(upload).await {
                                         hooks::toast::toast_api_error(&error);
                                         break;
